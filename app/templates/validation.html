@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}样本外验证 · {{ session.name }}{% endblock %}
+{% block content %}
+<h1>样本外滚动验证：{{ session.name }}</h1>
+<p class="lede">
+  {{ dataset_info.trading_days }} 个交易日，{{ dataset_info.records }} 条记录
+  （{{ dataset_info.first_day }} 至 {{ dataset_info.last_day }}）。
+  从第 M+1 个交易日起，把有下一交易日的日期每 K 个分为一段（末段可不足 K 日），
+  每段首日 {{ DECISION_TIME }} 只用紧邻其前的 M 个交易日评分选 N，段内固定使用入选 N，
+  验证命中按最终收盘价核算。
+</p>
+
+{% if param_error %}<div class="notice error">{{ param_error }}</div>{% endif %}
+
+<section class="card">
+  <h2>验证参数</h2>
+  <form method="get" action="/session/{{ session.id }}/validation" class="validation-form">
+    <div class="field">
+      <label for="candidates">候选 N（最多 {{ MAX_CANDIDATES }} 个，逗号分隔）</label>
+      <input id="candidates" name="candidates" type="text" inputmode="numeric"
+             value="{{ candidate_text }}" aria-describedby="candidates-hint">
+      <span id="candidates-hint" class="hint-inline">1–{{ MAX_WINDOW }} 的正整数，不可重复</span>
+    </div>
+    <div class="field">
+      <label for="m">训练天数 M</label>
+      <input id="m" name="m" type="number" min="1" step="1" value="{{ train_days }}">
+    </div>
+    <div class="field">
+      <label for="k">验证段长 K</label>
+      <input id="k" name="k" type="number" min="1" step="1" value="{{ segment_days }}">
+    </div>
+    <button class="primary" type="submit">运行验证</button>
+  </form>
+  <p class="hint">
+    训练评分按段首日 {{ DECISION_TIME }} 已发布的最新收盘价判断相邻两日涨跌，任一价缺失即跳过该笔；
+    验证预测用入选 N 的 {{ DECISION_TIME }} 仓位，命中按最终收盘价核算。训练样本全缺的段标记为“本段跳过”。
+  </p>
+</section>
+
+{% if validation %}
+  {% if validation.segment_count == 0 %}
+    <div class="notice warn">
+      当前参数下没有验证段：训练天数 M={{ validation.train_days }}
+      已不小于可用于验证的交易日数（{{ validation.eligible_days }} 个有下一交易日的日期）。
+      请调小 M 或载入更长的行情。
+    </div>
+  {% else %}
+    <div class="stats">
+      <div class="stat"><div class="k">验证段数</div><div class="v">{{ validation.segment_count }}</div></div>
+      <div class="stat"><div class="k">跳过段数</div><div class="v">{{ validation.skipped_count }}</div></div>
+      <div class="stat">
+        <div class="k">训练合计命中/样本</div>
+        <div class="v">{{ validation.total_training_hits }}/{{ validation.total_training_samples }}</div>
+      </div>
+      <div class="stat">
+        <div class="k">验证合计命中/样本</div>
+        <div class="v">{{ validation.total_validation_hits }}/{{ validation.total_validation_samples }}</div>
+      </div>
+      <div class="stat"><div class="k">跳过的验证笔数</div><div class="v">{{ validation.total_skipped_predictions }}</div></div>
+    </div>
+
+    <section class="card">
+      <h2>逐段结果</h2>
+      <div class="scroll">
+        <table class="segments">
+          <thead>
+            <tr>
+              <th style="text-align:left;">段</th>
+              <th style="text-align:left;">日期范围</th>
+              <th>段内天数</th>
+              <th>入选 N</th>
+              <th>训练命中/样本</th>
+              <th>验证命中/样本</th>
+              <th>段内跳过笔数</th>
+              <th style="text-align:left;">各候选训练评分（命中/样本）</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for seg in validation.segments %}
+            <tr class="{% if seg.skipped %}seg-skipped{% endif %}">
+              <td class="date">{{ seg.index + 1 }}</td>
+              <td class="date">{{ seg.start_date }} 至 {{ seg.end_date }}</td>
+              <td>{{ seg.day_count }}</td>
+              <td>
+                {% if seg.skipped %}
+                  <span class="tag missing">本段跳过</span>
+                {% else %}
+                  <strong>{{ seg.selected_window }}</strong>
+                {% endif %}
+              </td>
+              <td>
+                {% if seg.skipped %}<span class="muted">—</span>
+                {% else %}{{ seg.training_hits }}/{{ seg.training_samples }}{% endif %}
+              </td>
+              <td>
+                {% if seg.skipped %}<span class="muted">—</span>
+                {% else %}{{ seg.validation_hits }}/{{ seg.validation_samples }}{% endif %}
+              </td>
+              <td>{{ seg.skipped_predictions }}</td>
+              <td style="text-align:left;">
+                {% if seg.skipped %}
+                  <span class="muted">训练样本全缺，未选 N</span>
+                {% else %}
+                  <ul class="candidate-scores">
+                    {% for score in seg.training %}
+                    <li class="{% if score.window == seg.selected_window %}chosen{% endif %}">
+                      N={{ score.window }}：{{ score.hits }}/{{ score.samples }}
+                      {% if score.window == seg.selected_window %}<span class="tag badgel">入选</span>{% endif %}
+                    </li>
+                    {% endfor %}
+                  </ul>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="legend">
+        “入选”规则：训练命中数最多的候选 N，命中相同取较小 N；某候选在该段训练样本全部缺价时不参与入选。
+        末段不足 K 日时按实际天数显示。验证样本缺任一最终收盘价时该笔跳过，计入“段内跳过笔数”。
+      </p>
+    </section>
+  {% endif %}
+{% endif %}
+{% endblock %}

@@ -28,14 +28,20 @@ from .core import (
     replay,
 )
 from .store import store
+from .validation import MAX_CANDIDATES, walk_forward_validate
 
 BASE_DIR = Path(__file__).resolve().parent
 SAMPLE_PATH = BASE_DIR / "data" / "sample.csv"
+DEMO_PATH = BASE_DIR / "data" / "demo_market.csv"
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 app = FastAPI(title="均线回放对照", version=__version__)
 
 DEFAULT_WINDOW = 5
+
+DEFAULT_CANDIDATES = (2, 5, 10, 20)
+DEFAULT_TRAIN_DAYS = 10
+DEFAULT_SEGMENT_DAYS = 10
 
 
 def _parse_window(raw: str | int | None) -> int:
@@ -48,6 +54,42 @@ def _parse_window(raw: str | int | None) -> int:
     if value < 1 or value > MAX_WINDOW:
         raise DataError(f"均线天数必须在 1 到 {MAX_WINDOW} 之间")
     return value
+
+
+def _parse_positive_int(raw: str | int | None, label: str, default: int) -> int:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise DataError(f"{label} 必须为正整数，实际为 {raw!r}")
+    if value < 1:
+        raise DataError(f"{label} 必须为正整数")
+    return value
+
+
+def _parse_candidates(raw: str | None) -> list[int]:
+    if raw is None or not raw.strip():
+        return list(DEFAULT_CANDIDATES)
+    tokens = [part.strip() for part in raw.replace(";", ",").replace("，", ",").split(",")]
+    values: list[int] = []
+    for token in tokens:
+        if not token:
+            continue
+        try:
+            values.append(int(token))
+        except ValueError:
+            raise DataError(f"候选均线天数 N 必须为整数，实际为 {token!r}")
+    if not values:
+        raise DataError("至少填写 1 个候选均线天数 N")
+    if len(values) > MAX_CANDIDATES:
+        raise DataError(f"候选 N 最多 {MAX_CANDIDATES} 个")
+    for value in values:
+        if value < 1 or value > MAX_WINDOW:
+            raise DataError(f"候选均线天数 N 必须在 1 到 {MAX_WINDOW} 之间")
+    if len(set(values)) != len(values):
+        raise DataError("候选 N 不能重复")
+    return values
 
 
 def _describe_dataset(dataset: Dataset) -> dict:
@@ -99,6 +141,10 @@ templates.env.globals.update(
     STREAM_DESCRIPTIONS=STREAM_DESCRIPTIONS,
     DEFAULT_WINDOW=DEFAULT_WINDOW,
     MAX_WINDOW=MAX_WINDOW,
+    MAX_CANDIDATES=MAX_CANDIDATES,
+    DEFAULT_CANDIDATES=DEFAULT_CANDIDATES,
+    DEFAULT_TRAIN_DAYS=DEFAULT_TRAIN_DAYS,
+    DEFAULT_SEGMENT_DAYS=DEFAULT_SEGMENT_DAYS,
     DECISION_TIME=DECISION_TIME.strftime("%H:%M"),
 )
 
@@ -111,7 +157,12 @@ def healthz() -> dict:
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request) -> HTMLResponse:
     return templates.TemplateResponse(
-        request, "index.html", {"sample_available": SAMPLE_PATH.exists()}
+        request,
+        "index.html",
+        {
+            "sample_available": SAMPLE_PATH.exists(),
+            "demo_available": DEMO_PATH.exists(),
+        },
     )
 
 
@@ -142,6 +193,7 @@ async def load_uploaded(
             {
                 "error": "请选择一个 CSV 文件。",
                 "sample_available": SAMPLE_PATH.exists(),
+                "demo_available": DEMO_PATH.exists(),
             },
             status_code=400,
         )
@@ -152,7 +204,11 @@ async def load_uploaded(
         return templates.TemplateResponse(
             request,
             "index.html",
-            {"error": str(exc), "sample_available": SAMPLE_PATH.exists()},
+            {
+                "error": str(exc),
+                "sample_available": SAMPLE_PATH.exists(),
+                "demo_available": DEMO_PATH.exists(),
+            },
             status_code=400,
         )
     return RedirectResponse(
@@ -173,12 +229,41 @@ def load_sample(request: Request) -> HTMLResponse:
             {
                 "error": f"内置样例无法载入：{exc}",
                 "sample_available": False,
+                "demo_available": DEMO_PATH.exists(),
             },
             status_code=500,
         )
     session = store.create(dataset, name="内置样例")
     return RedirectResponse(
         url=f"/session/{session.id}/replay?window={DEFAULT_WINDOW}",
+        status_code=303,
+    )
+
+
+@app.post("/load-demo")
+def load_demo_market(request: Request) -> HTMLResponse:
+    try:
+        text = DEMO_PATH.read_text(encoding="utf-8")
+        dataset = build_dataset_from_csv(text)
+    except (OSError, DataError) as exc:
+        return templates.TemplateResponse(
+            request,
+            "index.html",
+            {
+                "error": f"演示行情无法载入：{exc}",
+                "sample_available": SAMPLE_PATH.exists(),
+                "demo_available": False,
+            },
+            status_code=500,
+        )
+    session = store.create(dataset, name="合成演示行情（180 交易日）")
+    candidate_text = ",".join(str(v) for v in DEFAULT_CANDIDATES)
+    return RedirectResponse(
+        url=(
+            f"/session/{session.id}/validation"
+            f"?candidates={candidate_text}"
+            f"&m={DEFAULT_TRAIN_DAYS}&k={DEFAULT_SEGMENT_DAYS}"
+        ),
         status_code=303,
     )
 
@@ -272,6 +357,56 @@ def divergence_page(
             "quote_differs": quote_differs,
             "divergence_count": divergence_count(left, right),
             "missing_by_stream": missing,
+        },
+    )
+
+
+@app.get("/session/{sid}/validation", response_class=HTMLResponse)
+def validation_page(
+    request: Request,
+    sid: str,
+    candidates: str | None = None,
+    m: str | None = None,
+    k: str | None = None,
+) -> HTMLResponse:
+    session = store.get(sid)
+    if session is None:
+        return _expired(request)
+
+    dataset = session.dataset
+    param_error: str | None = None
+    candidate_values = list(DEFAULT_CANDIDATES)
+    train_days = DEFAULT_TRAIN_DAYS
+    segment_days = DEFAULT_SEGMENT_DAYS
+    try:
+        candidate_values = _parse_candidates(candidates)
+        train_days = _parse_positive_int(m, "训练天数 M", DEFAULT_TRAIN_DAYS)
+        segment_days = _parse_positive_int(k, "验证段长 K", DEFAULT_SEGMENT_DAYS)
+    except DataError as exc:
+        param_error = str(exc)
+
+    validation = None
+    if param_error is None:
+        validation = walk_forward_validate(
+            dataset,
+            candidate_values,
+            train_days=train_days,
+            segment_days=segment_days,
+        )
+
+    return templates.TemplateResponse(
+        request,
+        "validation.html",
+        {
+            "session": session,
+            "dataset_info": _describe_dataset(dataset),
+            "window": candidate_values[0] if candidate_values else DEFAULT_WINDOW,
+            "candidate_text": ", ".join(str(v) for v in candidate_values),
+            "candidate_values": candidate_values,
+            "train_days": train_days,
+            "segment_days": segment_days,
+            "param_error": param_error,
+            "validation": validation,
         },
     )
 

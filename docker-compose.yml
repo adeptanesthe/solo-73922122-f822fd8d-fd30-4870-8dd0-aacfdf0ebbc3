@@ -13,6 +13,10 @@ services:
       # All CSV timestamps are naive local wall-clock values; pin the
       # container clock to the same zone so logs match the data.
       TZ: ${TZ:-Asia/Shanghai}
+    # The validation sweep's extra memory is linear in quote count plus
+    # trading-days x candidate count (measured ~25 MiB RSS for 12,000
+    # trading days and 5 candidates); 512 MiB leaves ample headroom.
+    mem_limit: 512m
     restart: unless-stopped
     healthcheck:
       test:

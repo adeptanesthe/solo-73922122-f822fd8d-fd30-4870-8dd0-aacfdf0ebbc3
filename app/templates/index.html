@@ -32,6 +32,21 @@
       {% if not sample_available %}<br><strong>样例文件不可用。</strong>{% endif %}
     </p>
   </section>
+
+  <section class="card">
+    <h2>载入合成演示行情</h2>
+    <form method="post" action="/load-demo">
+      <button type="submit" class="primary" {% if not demo_available %}disabled{% endif %}>
+        载入 180 交易日演示行情
+      </button>
+    </form>
+    <p class="hint">
+      由 <span class="mono">scripts/generate_demo_market.py</span> 以固定随机种子生成：含多段趋势/震荡行情、
+      连续 12 个交易日的发布中断（演示“本段跳过”）与多笔 16:30 后修订；载入后直接进入样本外滚动验证页，
+      可看到入选 N 跨段切换。
+      {% if not demo_available %}<br><strong>演示行情文件不可用。</strong>{% endif %}
+    </p>
+  </section>
 </div>
 
 <section class="card">
